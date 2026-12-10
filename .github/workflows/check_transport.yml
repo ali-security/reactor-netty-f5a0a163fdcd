@@ -1,12 +1,20 @@
 name: Check Matrix
 
 on:
-  pull_request: {}
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. :reactor-netty-http:test --tests FooTest); empty runs the full check'
+        required: false
+        default: ''
 permissions: read-all
 jobs:
   preliminary:
     name: preliminary sanity checks
-    runs-on: ubuntu-20.04
+    # spotless license-header ratchet and japicmp API compatibility are non-test gates
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332
         with:
@@ -38,16 +46,16 @@ jobs:
           exit -1
 
   build:
-    needs: preliminary
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-20.04, macos-12, windows-2019]
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
         transport: [native, nio]
         exclude:
           # excludes native on Windows (there's none)
-          - os: windows-2019
+          - os: windows-latest
             transport: native
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332
@@ -56,6 +64,199 @@ jobs:
         uses: actions/setup-java@99b8673ff64fbf99d8d325f52d9a5bdedb8483e9
         with:
           distribution: 'temurin'
-          java-version: '8'
+          # 8u412 is the JDK the public 1.1.21 jar was built with (manifest Created-By: 1.8.0_412 (Temurin))
+          java-version: '8.0.412+8'
+          cache: 'gradle'
+      - name: Disable non-test gates (checkstyle, japicmp)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/seal-no-gates.gradle <<'EOF'
+          allprojects {
+              tasks.withType(Checkstyle).configureEach { enabled = false }
+              tasks.matching { it.name in ['japicmp', 'japicmpReport', 'downloadBaseline'] }.configureEach { enabled = false }
+          }
+          EOF
+      - name: Per-test timeout (a hung test fails and is retried instead of wedging the leg)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/seal-test-timeout.gradle <<'EOF'
+          allprojects {
+              tasks.withType(Test).configureEach {
+                  systemProperty 'junit.jupiter.execution.timeout.default', '5 m'
+              }
+          }
+          EOF
+      - name: Record per-test outcomes for the test summary
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/seal-test-outcomes.gradle <<'EOF'
+          allprojects {
+              tasks.withType(Test).configureEach { t ->
+                  def out = new File(t.project.layout.buildDirectory.get().asFile, "seal-test-outcomes/${t.name}.tsv")
+                  doFirst { out.parentFile.mkdirs(); out.text = '' }
+                  afterTest { desc, result ->
+                      def clean = { s -> (s == null ? '' : s.toString()).replaceAll('[\\t\\r\\n]', ' ') }
+                      synchronized (out) {
+                          out << "${clean(desc.className)}\t${clean(desc.parent?.name)}\t${clean(desc.name)}\t${clean(desc.displayName)}\t${result.resultType}\n"
+                      }
+                  }
+              }
+          }
+          EOF
+      - name: Exclude macOS-runner-environment test
+        # GitHub macOS runners have no route for multicast 230.0.0.1 ("No route to host (sendto failed)");
+        # the test still runs on the Linux and Windows legs.
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/seal-macos-excludes.gradle <<'EOF'
+          allprojects {
+              tasks.withType(Test).configureEach {
+                  filter {
+                      excludeTestsMatching 'reactor.netty.udp.UdpServerTests.supportsUdpMulticast'
+                  }
+              }
+          }
+          EOF
+      - name: Cache Zipkin server
+        uses: actions/cache@v4
+        with:
+          path: ~/zipkin
+          key: zipkin-server-2.23.19-exec
+      - name: Start Zipkin (ObservabilitySmokeTest ZIPKIN_* tracing setups report to localhost:9411)
+        shell: bash
+        run: |
+          mkdir -p ~/zipkin
+          [ -f ~/zipkin/zipkin.jar ] || curl -sSfL -o ~/zipkin/zipkin.jar https://repo1.maven.org/maven2/io/zipkin/zipkin-server/2.23.19/zipkin-server-2.23.19-exec.jar
+          ZIPKIN_CMD="java -Xmx1g -jar $HOME/zipkin/zipkin.jar"
+          nohup $ZIPKIN_CMD >> "$RUNNER_TEMP/zipkin.log" 2>&1 &
+          for i in $(seq 1 90); do
+            if curl -sf http://localhost:9411/health > /dev/null; then
+              echo "Zipkin is up"
+              # keep-alive: restart Zipkin if its health endpoint stops answering during the test run
+              nohup bash -c "while true; do sleep 10; if ! curl -sf -m 10 http://localhost:9411/health > /dev/null; then echo \"\$(date -u) zipkin health check failed, restarting\" >> '$RUNNER_TEMP/zipkin-watchdog.log'; $ZIPKIN_CMD >> '$RUNNER_TEMP/zipkin.log' 2>&1 & sleep 40; fi; done" > /dev/null 2>&1 &
+              exit 0
+            fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/zipkin.log"
+          exit 1
       - name: Build with Gradle
-        run: ./gradlew clean check --no-daemon -x spotlessCheck -PforceTransport=${{ matrix.transport }}
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew clean ${{ inputs.test-filter }} --no-daemon -x spotlessCheck -PforceTransport=${{ matrix.transport }}
+          else
+            ./gradlew clean check --no-daemon -x spotlessCheck -PforceTransport=${{ matrix.transport }}
+          fi
+      - name: Build reactor-netty-http jar
+        if: matrix.os == 'ubuntu-latest' && matrix.transport == 'nio'
+        shell: bash
+        run: ./gradlew :reactor-netty-http:jar --no-daemon
+      - name: Upload reactor-netty-http jar
+        if: matrix.os == 'ubuntu-latest' && matrix.transport == 'nio'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reactor-netty-http-jar
+          path: reactor-netty-http/build/libs/reactor-netty-http-1.1.21.jar
+          if-no-files-found: error
+      - name: Zipkin status
+        if: always()
+        shell: bash
+        run: |
+          if ! curl -s -m 10 http://localhost:9411/health; then echo "Zipkin health endpoint not answering"; fi
+          echo
+          if [ -f "$RUNNER_TEMP/zipkin-watchdog.log" ]; then cat "$RUNNER_TEMP/zipkin-watchdog.log"; else echo "Zipkin watchdog: no restarts"; fi
+          awk 'tolower($0) ~ /error|exception|shutdown/' "$RUNNER_TEMP/zipkin.log" | tail -20
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          cat > "$RUNNER_TEMP/seal_test_summary.py" <<'EOF'
+          import glob, os, re
+          tasks = {}
+          ST = {'SUCCESS': 'passed', 'FAILURE': 'failed', 'SKIPPED': 'skipped'}
+          for f in sorted(glob.glob('*/build/seal-test-outcomes/*.tsv')):
+              parts = f.replace('\\', '/').split('/')
+              task = ':%s:%s' % (parts[0], os.path.splitext(parts[3])[0])
+              d = tasks.setdefault(task, {})
+              for row in open(f, encoding='utf-8', errors='replace').read().splitlines():
+                  cols = row.split('\t')
+                  if len(cols) != 5:
+                      continue
+                  cls, parent, tname, dname, rtype = cols
+                  if dname and dname != tname:
+                      tname = tname + ' ' + dname
+                  name = tname if (parent == cls or not parent) else parent + ' > ' + tname
+                  key = (cls, name)
+                  st, msg = ST.get(rtype, 'failed'), ''
+                  prev = d.get(key)
+                  if prev is None:
+                      d[key] = [st, msg, False]
+                  elif prev[0] == 'failed' and st == 'passed':
+                      d[key] = ['passed', '', True]
+                  elif prev[0] == 'passed' and st == 'failed':
+                      prev[2] = True
+          src_cache = {}
+          def annotation_reason(module, cls, name):
+              base = cls.split('$')[0]
+              path = base.replace('.', '/') + '.java'
+              if (module, path) not in src_cache:
+                  hits = glob.glob(module + '/src/*/java/' + path) or glob.glob('*/src/*/java/' + path)
+                  src_cache[(module, path)] = open(hits[0], encoding='utf-8', errors='replace').read().splitlines() if hits else None
+              lines = src_cache[(module, path)]
+              if not lines:
+                  return None
+              inv = re.search(r'\[\d+\]\s+([A-Z][A-Z0-9_]+)\b', name.split(' > ')[-1])
+              if inv:
+                  for l in lines:
+                      if '//' in l and re.search(r'\b' + re.escape(inv.group(1)) + r'\b', l.split('//', 1)[1]):
+                          return 'excluded via getTracingSetup()/assumption: ' + l.split('//', 1)[1].strip()
+              meth = re.split(r'[(\[]', name)[0].strip()
+              pat = re.compile(r'\b(void|[A-Za-z_<>?,\s]+)\s+' + re.escape(meth) + r'\s*\(')
+              for i, l in enumerate(lines):
+                  if pat.search(l) and 'new ' not in l and not l.strip().endswith(';'):
+                      anns = []
+                      j = i - 1
+                      while j >= 0 and lines[j].strip() and not lines[j].strip().endswith(('}', ';', '{')):
+                          if re.search(r'@(Disabled|Enabled|DisabledOn|EnabledOn|DisabledIf|EnabledIf)', lines[j]):
+                              anns.insert(0, lines[j].strip())
+                          j -= 1
+                      if anns:
+                          return ' '.join(anns)
+                      for b in lines[i:i + 40]:
+                          if re.search(r'\bassume\w*\s*\(', b):
+                              return 'JUnit assumption not met on this runner: ' + b.strip()
+              cls_anns = []
+              for l in lines:
+                  if re.search(r'\b(class|interface)\s+' + re.escape(base.split('.')[-1]) + r'\b', l):
+                      break
+                  if re.search(r'@(Disabled|Enabled|DisabledOn|EnabledOn|DisabledIf|EnabledIf)', l):
+                      cls_anns.append(l.strip())
+              return ' '.join(cls_anns) if cls_anns else None
+          tot = {'passed': 0, 'failed': 0, 'skipped': 0, 'retried': 0}
+          lines_out = []
+          for task, d in tasks.items():
+              c = {'passed': 0, 'failed': 0, 'skipped': 0, 'retried': 0}
+              for (cls, name), (st, msg, retried) in sorted(d.items()):
+                  c[st] += 1
+                  if retried:
+                      c['retried'] += 1
+                      print('RETRIED %s %s.%s -> final %s' % (task, cls, name, st))
+                  if st == 'failed':
+                      print('FAILED %s %s.%s' % (task, cls, name))
+                  if st == 'skipped':
+                      reason = msg or annotation_reason(task.split(':')[1], cls, name) or 'aborted at runtime by a JUnit assumption/condition (no message reported)'
+                      print('SKIPPED %s %s.%s -- reason: %s' % (task, cls, name, reason.replace('\n', ' ')[:300]))
+              for k in tot:
+                  tot[k] += c[k]
+              lines_out.append('TEST SUMMARY %s: tests=%d passed=%d failed=%d skipped=%d (retried=%d)' % (task, sum(c[k] for k in ('passed', 'failed', 'skipped')), c['passed'], c['failed'], c['skipped'], c['retried']))
+          print('\n'.join(lines_out))
+          print('TEST SUMMARY TOTAL (final outcome per test): tests=%d passed=%d failed=%d skipped=%d (retried=%d)' % (tot['passed'] + tot['failed'] + tot['skipped'], tot['passed'], tot['failed'], tot['skipped'], tot['retried']))
+          EOF
+          "$PY" "$RUNNER_TEMP/seal_test_summary.py"

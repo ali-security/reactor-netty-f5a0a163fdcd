@@ -1,8 +1,7 @@
 name: Check Reactor Netty 1.1.x with Reactor Core 3.6 SNAPSHOTS
 
 on:
-  schedule:
-    - cron: "0 14 * * *"
+  workflow_dispatch: {}
 permissions: read-all
 jobs:
   build:

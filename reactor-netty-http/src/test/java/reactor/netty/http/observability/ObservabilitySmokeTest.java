@@ -108,6 +108,12 @@ class ObservabilitySmokeTest extends SampleTestRunner {
 	}
 
 	@Override
+	public TracingSetup[] getTracingSetup() {
+		// WAVEFRONT_OTEL and WAVEFRONT_BRAVE are not run: they export to the Tanzu Observability (Wavefront) SaaS and need a server url + API token that the test config never sets
+		return new TracingSetup[] {TracingSetup.IN_MEMORY_OTEL, TracingSetup.IN_MEMORY_BRAVE, TracingSetup.ZIPKIN_OTEL, TracingSetup.ZIPKIN_BRAVE};
+	}
+
+	@Override
 	public SampleTestRunnerConsumer yourCode() {
 		return (bb, meterRegistry) -> {
 			Http2SslContextSpec serverCtxHttp = Http2SslContextSpec.forServer(ssc.certificate(), ssc.privateKey());
